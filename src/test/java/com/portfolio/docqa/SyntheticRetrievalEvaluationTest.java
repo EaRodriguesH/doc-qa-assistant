@@ -13,15 +13,16 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.TestPropertySource;
 
 import java.util.List;
+import java.util.Locale;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Separates a small calibration set from a harder held-out benchmark containing:
- * - confusable document pairs (e.g., production vs laptop backup, travel vs home-office reimbursement,
- *   engineering vs visitor access, SEV-1 outages vs scheduled maintenance, vacation vs parental leave)
- * - paraphrased questions with reduced literal word overlap
- * - plausible out-of-scope corporate questions sharing domain vocabulary ("policy", "reimbursement", "access")
+ * Fair retrieval benchmark comparing baseline TF-IDF against Hybrid BM25:
+ * 1. Calibrates each strategy's threshold independently on a dedicated calibration corpus (5 docs, 12 queries).
+ * 2. Evaluates both strategies on a separate held-out corpus (10 docs in 5 confusable pairs, 30 queries:
+ *    14 answerable with paraphrases + 16 plausible out-of-scope corporate queries).
+ * 3. Logs a threshold sweep curve for both strategies so conclusions rest on apples-to-apples numbers.
  */
 @SpringBootTest
 @TestPropertySource(properties = {
@@ -46,6 +47,7 @@ class SyntheticRetrievalEvaluationTest {
 
     private record EvalMetrics(
             String strategy,
+            double threshold,
             int answerable,
             int ungrounded,
             double recallAt1,
@@ -54,6 +56,10 @@ class SyntheticRetrievalEvaluationTest {
             double refusalAccuracy,
             double falseRefusalRate
     ) {
+        double harmonicMean() {
+            double denom = recallAt1 + refusalAccuracy;
+            return denom == 0.0 ? 0.0 : (2.0 * recallAt1 * refusalAccuracy) / denom;
+        }
     }
 
     @BeforeEach
@@ -63,33 +69,104 @@ class SyntheticRetrievalEvaluationTest {
     }
 
     @Test
-    void calibrationSetSanityCheck() {
-        service.ingest("Calibration Backup Guide", "cal-backup.md",
-                "Database snapshots run nightly at 02:00 UTC and are kept for 30 days with AES-256 encryption.");
-        service.ingest("Calibration Travel Guide", "cal-travel.md",
+    void calibratesThresholdsOnCalibrationSetAndEvaluatesFairlyOnExpandedHeldOutSet() {
+        // --- STEP 1: CALIBRATION CORPUS (5 docs, 12 queries: 6 answerable + 6 plausible OOS) ---
+        service.ingest("Calibration Backup Policy", "cal-backup.md",
+                "Nightly database snapshots run at 02:00 UTC and are retained for 30 days with AES-256 encryption.");
+        service.ingest("Calibration Travel Policy", "cal-travel.md",
                 "Domestic business travel meals are reimbursed up to 75 USD per day with itemized receipts.");
-        service.ingest("Calibration MFA Guide", "cal-mfa.md",
-                "FIDO2 hardware security keys are mandatory for production SSH access and expire after 4 hours.");
+        service.ingest("Calibration MFA Standard", "cal-mfa.md",
+                "FIDO2 hardware security keys are mandatory for production SSH access and temporary sessions expire after 4 hours.");
+        service.ingest("Calibration Patch SLA", "cal-patch.md",
+                "Critical CVE security patches on internet-facing servers must be deployed within 48 hours of advisory release.");
+        service.ingest("Calibration Onboarding Checklist", "cal-onboard.md",
+                "New hires complete security awareness training within their first 10 business days and receive laptop encryption keys.");
 
-        List<EvalCase> calibration = List.of(
-                new EvalCase("How long are database snapshots kept?", "Calibration Backup Guide", false),
-                new EvalCase("What is the daily meal limit for domestic business travel?", "Calibration Travel Guide", false),
-                new EvalCase("How long does production SSH access last?", "Calibration MFA Guide", false),
-                new EvalCase("How do I expense a gym membership?", null, true)
+        List<EvalCase> calibrationCases = List.of(
+                new EvalCase("How long are nightly database snapshots retained?", "Calibration Backup Policy", false),
+                new EvalCase("What is the daily meal allowance for domestic travel?", "Calibration Travel Policy", false),
+                new EvalCase("How many hours until temporary production SSH sessions expire?", "Calibration MFA Standard", false),
+                new EvalCase("Within how many hours must critical CVE patches be deployed?", "Calibration Patch SLA", false),
+                new EvalCase("When must new hires finish security awareness training?", "Calibration Onboarding Checklist", false),
+                new EvalCase("Which encryption algorithm protects nightly database snapshots?", "Calibration Backup Policy", false),
+                // 6 plausible OOS calibration queries
+                new EvalCase("How do I expense a monthly gym membership?", null, true),
+                new EvalCase("What is the annual bonus payout schedule for engineers?", null, true),
+                new EvalCase("Can employees bring dogs into the office building?", null, true),
+                new EvalCase("How do I request a corporate credit card limit increase?", null, true),
+                new EvalCase("What is the dental insurance deductible for dependents?", null, true),
+                new EvalCase("Who approves international first-class flight upgrades?", null, true)
         );
 
-        EvalMetrics hybrid = evaluate("hybrid", calibration);
-        log.info("CALIBRATION (hybrid) -> Recall@1={}, Recall@3={}, MRR={}, RefusalAcc={}, FalseRefusal={}",
-                fmt(hybrid.recallAt1()), fmt(hybrid.recallAt3()), fmt(hybrid.mrr()),
-                fmt(hybrid.refusalAccuracy()), fmt(hybrid.falseRefusalRate()));
+        EvalMetrics bestTfidfCal = calibrate("tfidf", calibrationCases);
+        EvalMetrics bestHybridCal = calibrate("hybrid", calibrationCases);
 
-        assertThat(hybrid.recallAt3()).isGreaterThanOrEqualTo(0.95);
-        assertThat(hybrid.refusalAccuracy()).isEqualTo(1.0);
+        log.info("CALIBRATION BEST (tfidf  @ {}) -> R@1={}, R@3={}, MRR={}, RefusalAcc={}, FalseRefusal={}, HMean={}",
+                fmt2(bestTfidfCal.threshold()), fmt(bestTfidfCal.recallAt1()), fmt(bestTfidfCal.recallAt3()),
+                fmt(bestTfidfCal.mrr()), fmt(bestTfidfCal.refusalAccuracy()), fmt(bestTfidfCal.falseRefusalRate()),
+                fmt(bestTfidfCal.harmonicMean()));
+        log.info("CALIBRATION BEST (hybrid @ {}) -> R@1={}, R@3={}, MRR={}, RefusalAcc={}, FalseRefusal={}, HMean={}",
+                fmt2(bestHybridCal.threshold()), fmt(bestHybridCal.recallAt1()), fmt(bestHybridCal.recallAt3()),
+                fmt(bestHybridCal.mrr()), fmt(bestHybridCal.refusalAccuracy()), fmt(bestHybridCal.falseRefusalRate()),
+                fmt(bestHybridCal.harmonicMean()));
+
+        // --- STEP 2: SEPARATE HELD-OUT CORPUS (10 docs in 5 confusable pairs, 30 queries: 14 answerable + 16 OOS) ---
+        cleanDb();
+        ingestHeldOutCorpus();
+        List<EvalCase> heldOutCases = heldOutQueries();
+
+        EvalMetrics tfidfHeldOut = evaluate("tfidf", bestTfidfCal.threshold(), heldOutCases);
+        EvalMetrics hybridHeldOut = evaluate("hybrid", bestHybridCal.threshold(), heldOutCases);
+
+        log.info("HELD-OUT (calibrated tfidf  @ {}) -> R@1={}, R@3={}, MRR={}, RefusalAcc={}, FalseRefusal={}, HMean={}",
+                fmt2(tfidfHeldOut.threshold()), fmt(tfidfHeldOut.recallAt1()), fmt(tfidfHeldOut.recallAt3()),
+                fmt(tfidfHeldOut.mrr()), fmt(tfidfHeldOut.refusalAccuracy()), fmt(tfidfHeldOut.falseRefusalRate()),
+                fmt(tfidfHeldOut.harmonicMean()));
+        log.info("HELD-OUT (calibrated hybrid @ {}) -> R@1={}, R@3={}, MRR={}, RefusalAcc={}, FalseRefusal={}, HMean={}",
+                fmt2(hybridHeldOut.threshold()), fmt(hybridHeldOut.recallAt1()), fmt(hybridHeldOut.recallAt3()),
+                fmt(hybridHeldOut.mrr()), fmt(hybridHeldOut.refusalAccuracy()), fmt(hybridHeldOut.falseRefusalRate()),
+                fmt(hybridHeldOut.harmonicMean()));
+
+        // --- STEP 3: THRESHOLD SWEEP CURVE ON HELD-OUT FOR TRANSPARENT COMPARISON ---
+        double[] sweep = {0.14, 0.17, 0.20, 0.24, 0.28};
+        for (double th : sweep) {
+            EvalMetrics t = evaluate("tfidf", th, heldOutCases);
+            EvalMetrics h = evaluate("hybrid", th, heldOutCases);
+            log.info("SWEEP @ {} | tfidf:  R@1={} R@3={} RefAcc={} FalseRef={} | hybrid: R@1={} R@3={} RefAcc={} FalseRef={}",
+                    fmt2(th),
+                    fmt(t.recallAt1()), fmt(t.recallAt3()), fmt(t.refusalAccuracy()), fmt(t.falseRefusalRate()),
+                    fmt(h.recallAt1()), fmt(h.recallAt3()), fmt(h.refusalAccuracy()), fmt(h.falseRefusalRate()));
+        }
+
+        // Regression guardrails on calibrated held-out metrics (30 queries: 14 answerable + 16 OOS)
+        assertThat(heldOutCases.stream().filter(EvalCase::shouldRefuse).count()).isGreaterThanOrEqualTo(15);
+        assertThat(tfidfHeldOut.recallAt3()).isGreaterThanOrEqualTo(0.60);
+        assertThat(hybridHeldOut.recallAt3()).isGreaterThanOrEqualTo(0.75);
+        assertThat(tfidfHeldOut.refusalAccuracy()).isGreaterThanOrEqualTo(0.70);
+        assertThat(hybridHeldOut.refusalAccuracy()).isGreaterThanOrEqualTo(0.85);
+        assertThat(hybridHeldOut.harmonicMean()).isGreaterThan(tfidfHeldOut.harmonicMean());
     }
 
-    @Test
-    void heldOutHardBenchmarkComparesBaselineTfIdfAgainstHybridBm25() {
-        // 10 fictional documents arranged in 5 confusable pairs (Northwind Cloud Corp)
+    private EvalMetrics calibrate(String strategy, List<EvalCase> cases) {
+        double bestHMean = -1.0;
+        java.util.List<EvalMetrics> all = new java.util.ArrayList<>();
+        for (int step = 8; step <= 40; step += 2) {
+            double th = step / 100.0;
+            EvalMetrics m = evaluate(strategy, th, cases);
+            all.add(m);
+            if (m.harmonicMean() > bestHMean) {
+                bestHMean = m.harmonicMean();
+            }
+        }
+        final double target = bestHMean;
+        List<EvalMetrics> tied = all.stream()
+                .filter(m -> Math.abs(m.harmonicMean() - target) <= 1e-9)
+                .toList();
+        // Pick the midpoint of the optimal plateau (maximum margin between answerable and OOS)
+        return tied.get(tied.size() / 2);
+    }
+
+    private void ingestHeldOutCorpus() {
         service.ingest("Production Database Backup Standard", "prod-backup.md",
                 "Production PostgreSQL clusters execute automated full snapshots every night at 02:00 UTC and WAL archiving every 5 minutes. "
                         + "Encrypted backups remain in cold object storage for 30 days. Recovery Point Objective (RPO) is 15 minutes and Recovery Time Objective (RTO) is 2 hours.");
@@ -124,55 +201,47 @@ class SyntheticRetrievalEvaluationTest {
         service.ingest("Medical and Parental Leave Policy", "medical-parental-leave.md",
                 "Eligible employees receive 16 weeks of fully paid parental leave following birth or adoption. "
                         + "Short-term medical leave beyond 3 consecutive workdays requires a physician note submitted to People Operations.");
+    }
 
-        // 20 held-out queries: 14 answerable (including paraphrases & confusable pairs) + 6 plausible out-of-scope
-        List<EvalCase> heldOut = List.of(
-                // Pair 1: Prod DB backup vs Laptop backup
+    private List<EvalCase> heldOutQueries() {
+        return List.of(
+                // 14 answerable queries (paraphrases & confusable pairs)
                 new EvalCase("What is the maximum acceptable downtime and data loss target for production databases?", "Production Database Backup Standard", false),
                 new EvalCase("How many days are workstation home folder snapshots kept for self-restore?", "Employee Laptop Backup Guidelines", false),
                 new EvalCase("How often do corporate laptops sync files to cloud backup?", "Employee Laptop Backup Guidelines", false),
-                // Pair 2: Travel vs Home office
                 new EvalCase("What is the daily cap for food expenses while on a work trip?", "Domestic Business Travel Reimbursement", false),
                 new EvalCase("How much money do newly hired remote workers get for a desk or ergonomic chair?", "Home Office Equipment Stipend", false),
                 new EvalCase("Within how many days must invoices for ergonomic monitors be submitted?", "Home Office Equipment Stipend", false),
-                // Pair 3: Prod access vs Visitor badge
                 new EvalCase("After how many hours do temporary elevated production roles expire?", "Production Privileged Access Control", false),
                 new EvalCase("Can an external guest walk unescorted inside headquarters without a host?", "Office Visitor & Contractor Badge Policy", false),
                 new EvalCase("What must contractors sign at reception before receiving a temporary badge?", "Office Visitor & Contractor Badge Policy", false),
-                // Pair 4: SEV-1 vs Planned maintenance
                 new EvalCase("How frequently must status page updates be published during a critical outage?", "SEV-1 & SEV-2 Incident Response Runbook", false),
                 new EvalCase("How many days after restoring service is a blameless postmortem due?", "SEV-1 & SEV-2 Incident Response Runbook", false),
                 new EvalCase("How much advance notice do clients get before scheduled Sunday upgrades?", "Planned Maintenance Window Policy", false),
-                // Pair 5: Vacation vs Medical/Parental
                 new EvalCase("How many unused annual vacation days can roll over into the following year?", "Annual Paid Vacation Policy", false),
                 new EvalCase("How many weeks of paid time off are granted after adoption or birth?", "Medical and Parental Leave Policy", false),
 
-                // 6 plausible out-of-scope corporate queries (harder than trivia because they share corporate vocabulary)
+                // 16 plausible out-of-scope corporate queries
                 new EvalCase("What is the monthly commuter transit pass reimbursement amount?", null, true),
                 new EvalCase("Does the company reimburse English language courses or MBA tuition?", null, true),
                 new EvalCase("What is the BYOD policy for installing corporate email on personal phones?", null, true),
                 new EvalCase("Who approves weekend overtime compensation for hourly contractors?", null, true),
                 new EvalCase("What is the storage quota per employee on corporate Google Drive?", null, true),
-                new EvalCase("How do I configure the WireGuard VPN client on Ubuntu Linux?", null, true)
+                new EvalCase("How do I configure the WireGuard VPN client on Ubuntu Linux?", null, true),
+                new EvalCase("How much is the monthly parking garage subsidy at headquarters?", null, true),
+                new EvalCase("What is the childcare reimbursement allowance for working parents?", null, true),
+                new EvalCase("When are annual performance bonuses paid out to engineering staff?", null, true),
+                new EvalCase("Does the company offer payroll salary advance loans?", null, true),
+                new EvalCase("Are pets allowed inside the main headquarters office?", null, true),
+                new EvalCase("Which provider handles international business travel medical insurance?", null, true),
+                new EvalCase("After how many years of tenure do employees qualify for paid sabbatical leave?", null, true),
+                new EvalCase("What is the annual orthodontic coverage limit under the dental plan?", null, true),
+                new EvalCase("Can engineers expense personal IDE licenses or software subscriptions?", null, true),
+                new EvalCase("What is the corporate wellness discount for local fitness gyms?", null, true)
         );
-
-        EvalMetrics tfidf = evaluate("tfidf", heldOut);
-        EvalMetrics hybrid = evaluate("hybrid", heldOut);
-
-        log.info("HELD-OUT BENCHMARK (baseline tfidf)  -> Recall@1={}, Recall@3={}, MRR={}, RefusalAcc={}, FalseRefusal={}",
-                fmt(tfidf.recallAt1()), fmt(tfidf.recallAt3()), fmt(tfidf.mrr()),
-                fmt(tfidf.refusalAccuracy()), fmt(tfidf.falseRefusalRate()));
-        log.info("HELD-OUT BENCHMARK (improved hybrid) -> Recall@1={}, Recall@3={}, MRR={}, RefusalAcc={}, FalseRefusal={}",
-                fmt(hybrid.recallAt1()), fmt(hybrid.recallAt3()), fmt(hybrid.mrr()),
-                fmt(hybrid.refusalAccuracy()), fmt(hybrid.falseRefusalRate()));
-
-        // Guardrails: hybrid should maintain strong retrieval quality and beat or match baseline refusal discipline
-        assertThat(hybrid.recallAt3()).isGreaterThanOrEqualTo(0.70);
-        assertThat(hybrid.mrr()).isGreaterThanOrEqualTo(0.65);
-        assertThat(hybrid.refusalAccuracy()).isGreaterThanOrEqualTo(tfidf.refusalAccuracy());
     }
 
-    private EvalMetrics evaluate(String strategy, List<EvalCase> cases) {
+    private EvalMetrics evaluate(String strategy, double threshold, List<EvalCase> cases) {
         int answerable = 0;
         int hitAt1 = 0;
         int hitAt3 = 0;
@@ -183,22 +252,16 @@ class SyntheticRetrievalEvaluationTest {
         int correctRefusals = 0;
 
         for (EvalCase ec : cases) {
-            DocQaDtos.AskResponse response = service.ask(ec.question(), 3, null, strategy);
+            DocQaDtos.AskResponse response = service.ask(ec.question(), 3, threshold, strategy);
             if (ec.shouldRefuse()) {
                 ungrounded++;
                 if (!response.answered()) {
                     correctRefusals++;
-                } else {
-                    log.debug("[{}] FALSE POSITIVE on OOS query '{}' -> cited {}",
-                            strategy, ec.question(),
-                            response.citations().isEmpty() ? "none" : response.citations().get(0).documentTitle()
-                                    + " (" + response.citations().get(0).score() + ")");
                 }
             } else {
                 answerable++;
                 if (!response.answered()) {
                     falseRefusals++;
-                    log.debug("[{}] FALSE REFUSAL on answerable query '{}'", strategy, ec.question());
                     continue;
                 }
                 List<String> titles = response.citations().stream()
@@ -211,14 +274,13 @@ class SyntheticRetrievalEvaluationTest {
                 if (rank >= 0 && rank < 3) {
                     hitAt3++;
                     rrSum += 1.0 / (rank + 1);
-                } else {
-                    log.debug("[{}] MISS on '{}' (expected '{}', got {})", strategy, ec.question(), ec.expectedDocTitle(), titles);
                 }
             }
         }
 
         return new EvalMetrics(
                 strategy,
+                threshold,
                 answerable,
                 ungrounded,
                 (double) hitAt1 / answerable,
@@ -230,6 +292,10 @@ class SyntheticRetrievalEvaluationTest {
     }
 
     private String fmt(double v) {
-        return String.format(java.util.Locale.ROOT, "%.3f", v);
+        return String.format(Locale.ROOT, "%.3f", v);
+    }
+
+    private String fmt2(double v) {
+        return String.format(Locale.ROOT, "%.2f", v);
     }
 }

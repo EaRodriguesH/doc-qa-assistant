@@ -138,9 +138,15 @@ public class DocumentQaService {
     }
 
     @Transactional
-    public DocQaDtos.DocumentResponse updateDocument(UUID documentId, String title, String sourceName, String content) {
+    public DocQaDtos.DocumentResponse updateDocument(UUID documentId, String title, String sourceName,
+                                                     String content, Integer expectedVersion) {
         DocumentEntity doc = documentRepository.findById(documentId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Document not found: " + documentId));
+
+        if (expectedVersion != null && doc.getVersion() != expectedVersion) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "Version mismatch: expected " + expectedVersion + " but current version is " + doc.getVersion());
+        }
 
         String normalizedContent = normalizeContent(content);
         String cleanTitle = title.trim();
@@ -153,8 +159,6 @@ public class DocumentQaService {
         }
 
         Instant now = Instant.now();
-        doc.updateContent(cleanTitle, effectiveSource, normalizedContent, newHash, now);
-
         chunkRepository.deleteByDocumentId(documentId);
         chunkRepository.flush();
 
@@ -163,10 +167,12 @@ public class DocumentQaService {
                 .map(s -> new DocumentChunkEntity(documentId, s.index(), s.startOffset(), s.endOffset(), s.content(), now))
                 .toList();
         chunkRepository.saveAll(entities);
-        doc.markReady(entities.size(), now);
-        documentRepository.save(doc);
 
-        return toDocResponse(doc, false);
+        doc.updateContent(cleanTitle, effectiveSource, normalizedContent, newHash, now);
+        doc.markReady(entities.size(), now);
+        DocumentEntity saved = documentRepository.saveAndFlush(doc);
+
+        return toDocResponse(saved, false);
     }
 
     @Transactional

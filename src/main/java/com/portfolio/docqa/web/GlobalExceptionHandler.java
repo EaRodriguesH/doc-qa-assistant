@@ -1,6 +1,8 @@
 package com.portfolio.docqa.web;
 
 import com.portfolio.docqa.llm.OllamaUnavailableException;
+import jakarta.persistence.OptimisticLockException;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
@@ -21,6 +23,16 @@ import java.util.Map;
 
 @RestControllerAdvice
 public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
+
+    @ExceptionHandler({OptimisticLockingFailureException.class, OptimisticLockException.class})
+    public ProblemDetail handleOptimisticLock(Exception ex) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(
+                HttpStatus.CONFLICT,
+                "Document was modified concurrently. Re-fetch the latest version and retry."
+        );
+        pd.setTitle("Concurrent Update Conflict");
+        return pd;
+    }
 
     @ExceptionHandler({OllamaUnavailableException.class, ResourceAccessException.class})
     public ProblemDetail handleUpstreamUnavailable(Exception ex) {

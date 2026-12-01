@@ -44,16 +44,13 @@ public class DocumentIndexingWorker {
             return;
         }
         try {
-            doc.markProcessing(Instant.now());
-            documentRepository.saveAndFlush(doc);
-
             chunkRepository.deleteByDocumentId(documentId);
             chunkRepository.flush();
 
             List<TextChunker.ChunkSlice> slices = chunker.split(doc.getRawContent());
             if (slices.isEmpty()) {
                 doc.markFailed("Document produced zero indexable chunks", Instant.now());
-                documentRepository.save(doc);
+                documentRepository.saveAndFlush(doc);
                 return;
             }
             Instant now = Instant.now();
@@ -62,7 +59,7 @@ public class DocumentIndexingWorker {
                     .toList();
             chunkRepository.saveAll(entities);
             doc.markReady(entities.size(), now);
-            documentRepository.save(doc);
+            documentRepository.saveAndFlush(doc);
             log.debug("Indexed document {} into {} chunks", documentId, entities.size());
         } catch (Exception ex) {
             log.warn("Async indexing failed for document {}: {}", documentId, ex.getMessage());

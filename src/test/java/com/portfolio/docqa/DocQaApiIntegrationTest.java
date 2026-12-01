@@ -108,4 +108,35 @@ class DocQaApiIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.answered").value(false));
     }
+
+    @Test
+    void rejectsBinaryUploadsPathTraversalAndUnsupportedExtensionsWithout500() throws Exception {
+        // Binary bytes (PNG header + NUL + invalid UTF-8)
+        MockMultipartFile binaryFile = new MockMultipartFile(
+                "file", "image.txt", "application/octet-stream",
+                new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x00, (byte) 0xFF, (byte) 0xFE});
+        mockMvc.perform(multipart("/api/documents/upload").file(binaryFile))
+                .andExpect(status().isUnsupportedMediaType());
+
+        // Invalid UTF-8 without NUL byte
+        MockMultipartFile badUtf8 = new MockMultipartFile(
+                "file", "corrupt.md", "text/plain",
+                new byte[]{(byte) 0xC3, (byte) 0x28, (byte) 0xA0, (byte) 0xA1});
+        mockMvc.perform(multipart("/api/documents/upload").file(badUtf8))
+                .andExpect(status().isUnsupportedMediaType());
+
+        // Path traversal filename
+        MockMultipartFile traversal = new MockMultipartFile(
+                "file", "../../evil.sh", "text/plain",
+                "echo pwned".getBytes(StandardCharsets.UTF_8));
+        mockMvc.perform(multipart("/api/documents/upload").file(traversal))
+                .andExpect(status().isBadRequest());
+
+        // Unsupported file extension
+        MockMultipartFile badExt = new MockMultipartFile(
+                "file", "payload.sh", "text/plain",
+                "echo hi".getBytes(StandardCharsets.UTF_8));
+        mockMvc.perform(multipart("/api/documents/upload").file(badExt))
+                .andExpect(status().isUnsupportedMediaType());
+    }
 }

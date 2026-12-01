@@ -69,6 +69,28 @@ class OllamaAnswerGeneratorContractTest {
     }
 
     @Test
+    void treatsNaturalLanguageRefusalWithoutCitationAsRefused() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/chat", exchange -> {
+            byte[] bytes = "{\"message\":{\"role\":\"assistant\",\"content\":\"I can't answer that based on the provided excerpts.\"}}"
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(bytes);
+            }
+        });
+        server.start();
+
+        String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+        OllamaAnswerGenerator generator = new OllamaAnswerGenerator(baseUrl, "llama3.1:8b", 10, false);
+
+        AnswerGenerator.GenerationResult res = generator.generate("What is the CEO salary?", sampleEvidence());
+        assertThat(res.answered()).isFalse();
+        assertThat(res.refusalReason()).isNotBlank();
+    }
+
+    @Test
     void throwsOllamaUnavailableExceptionOnHttp500WhenFallbackDisabled() throws Exception {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/api/chat", exchange -> {

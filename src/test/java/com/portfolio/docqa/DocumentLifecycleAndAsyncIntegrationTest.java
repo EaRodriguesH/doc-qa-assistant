@@ -213,4 +213,62 @@ class DocumentLifecycleAndAsyncIntegrationTest {
         mockMvc.perform(get("/api/documents?page=-1&size=20"))
                 .andExpect(status().isBadRequest());
     }
+
+    @Test
+    void enforcesOptimisticLockingViaIfMatchAndHandlesConcurrentUpdatesCleanly() throws Exception {
+        String created = mockMvc.perform(post("/api/documents")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"title":"Optimistic Doc","sourceName":"opt.md","content":"Initial version one content for optimistic lock test."}
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(header().string("ETag", "\"1\""))
+                .andReturn().getResponse().getContentAsString();
+        String docId = objectMapper.readTree(created).get("id").asText();
+
+        // Stale If-Match -> 409 Conflict
+        mockMvc.perform(put("/api/documents/" + docId)
+                        .header("If-Match", "\"99\"")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"title":"Optimistic Doc","sourceName":"opt.md","content":"Stale write attempt."}
+                                """))
+                .andExpect(status().isConflict());
+
+        // Matching If-Match -> 200 OK and ETag increments to "2"
+        mockMvc.perform(put("/api/documents/" + docId)
+                        .header("If-Match", "\"1\"")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"title":"Optimistic Doc","sourceName":"opt.md","content":"Updated version two content."}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(header().string("ETag", "\"2\""))
+                .andExpect(jsonPath("$.version").value(2));
+
+        // Concurrent PUTs with same If-Match "2" -> exactly one 200 and the rest 409 (0x500)
+        int threads = 4;
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        try {
+            java.util.List<java.util.concurrent.Callable<Integer>> tasks = new java.util.ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                final int idx = i;
+                tasks.add(() -> mockMvc.perform(put("/api/documents/" + docId)
+                                .header("If-Match", "\"2\"")
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("{\"title\":\"Optimistic Doc\",\"sourceName\":\"opt.md\",\"content\":\"Concurrent update " + idx + " payload.\"}"))
+                        .andReturn().getResponse().getStatus());
+            }
+            var futures = pool.invokeAll(tasks);
+            java.util.List<Integer> codes = new java.util.ArrayList<>();
+            for (var f : futures) {
+                codes.add(f.get());
+            }
+            assertThat(codes).allSatisfy(c -> assertThat(c).isIn(200, 409));
+            assertThat(codes.stream().filter(c -> c == 200).count()).isEqualTo(1);
+            assertThat(codes.stream().filter(c -> c == 409).count()).isEqualTo(threads - 1);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 }

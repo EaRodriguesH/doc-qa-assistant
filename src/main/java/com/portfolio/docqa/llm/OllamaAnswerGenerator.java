@@ -92,7 +92,7 @@ public class OllamaAnswerGenerator implements AnswerGenerator {
         }
 
         String content = response.message().content().trim();
-        if (content.isEmpty() || content.toUpperCase().contains(REFUSAL_TOKEN)) {
+        if (content.isEmpty() || isRefusalResponse(content)) {
             return new GenerationResult(
                     false,
                     null,
@@ -102,6 +102,25 @@ public class OllamaAnswerGenerator implements AnswerGenerator {
             );
         }
         return new GenerationResult(true, content, null, "ollama:" + model, false);
+    }
+
+    private boolean isRefusalResponse(String content) {
+        String upper = content.toUpperCase();
+        if (upper.contains(REFUSAL_TOKEN)) {
+            return true;
+        }
+        // If the model did not cite any excerpt ([1], [2], ...) and replied with a refusal phrase, treat as refusal
+        boolean hasCitation = content.matches("(?s).*\\[\\d+\\].*");
+        if (hasCitation) {
+            return false;
+        }
+        String lower = content.toLowerCase();
+        return lower.contains("i can't answer")
+                || lower.contains("i cannot answer")
+                || lower.contains("not enough information")
+                || lower.contains("insufficient information")
+                || lower.contains("no information provided")
+                || lower.contains("cannot be answered from the provided");
     }
 
     private GenerationResult handleOllamaFailure(String message, Throwable cause,

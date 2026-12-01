@@ -6,53 +6,46 @@
 
 ## Português
 
-Serviço **Spring Boot 3.5 (Java 21)** de **perguntas e respostas sobre documentos (RAG grounded)** com persistência em **PostgreSQL + Flyway**, **Docker Compose**, **ciclo de vida completo de documentos** (criar, deduplicar por SHA-256, listar com paginação/filtro, detalhar chunks, atualizar com versionamento e proteção contra conflito, reindexar, remover), **ingestão assíncrona com máquina de estados (`PENDING → PROCESSING → READY | FAILED`)**, **busca híbrida melhorada comparada ao baseline TF-IDF**, **histórico persistido de perguntas e citações**, **recusa automática quando sem base** e **integração opcional com Ollama local** (com tratamento de erro `503` ou fallback configurável).
+Serviço **Spring Boot 3.5 (Java 21)** de **perguntas e respostas sobre documentos (RAG grounded)** com persistência em **PostgreSQL + Flyway**, **Docker Compose**, **ciclo de vida completo de documentos** (criar, deduplicar, listar com paginação/filtro, detalhar chunks, atualizar com controle otimista `@Version` + `ETag`/`If-Match`, reindexar, remover), **ingestão assíncrona com estados (`PENDING → PROCESSING → READY | FAILED`)**, **validação estrita de upload UTF-8**, **busca híbrida BM25 comparada de forma justa ao baseline TF-IDF**, **histórico persistido de perguntas e citações**, **recusa automática quando sem base** e **integração opcional com Ollama local**.
 
-### Arquitetura
+### Principais recursos e garantias
 
-```
-Ingestão Síncrona (POST /api/documents, /api/documents/upload)
-Ingestão Assíncrona (POST /api/documents/async → 202 Accepted)
-   │  ├─ Deduplicação SHA-256 + TextChunker (max 420 chars, overlap 80)
-   │  └─ Worker @Async ("ingestionExecutor"): PENDING → PROCESSING → READY | FAILED
-   ▼
-PostgreSQL 16 + Flyway (V1__init_doc_qa.sql, V2__lifecycle_async_and_qa_history.sql)
-   ├─ documents (status, version, raw_content, content_hash, indexed_at)
-   ├─ document_chunks (chunk_index, start_offset, end_offset, content)
-   └─ qa_history + qa_history_citations (auditoria de perguntas, respostas, recusas e fontes)
-   ▼
-Pergunta (POST /api/qa/ask)
-   ├─ Somente documentos READY entram na busca
-   ├─ ChunkRetriever:
-   │    ├─ hybrid (padrão): BM25 (k1=1.5, b=0.75) + LightStemmer PT/EN + title boost + char 4-gram cosine + cobertura IDF
-   │    └─ tfidf (baseline): TF-IDF + cosseno L2
-   ├─ Retrieval Gate (minScore): se nenhum trecho passa → RECUSA sem chamar LLM
-   └─ AnswerGenerator:
-        ├─ extractive (padrão, determinístico, zero rede)
-        └─ ollama (opcional: POST /api/chat local; HTTP 503 ou fallback extrativo opt-in)
-```
+- **Ciclo de vida e concorrência:** `POST /api/documents`, `POST /api/documents/async` (`202`), `POST /api/documents/upload` (`?async=true|false`), `GET /api/documents?status=READY&page=0&size=20`, `GET /api/documents/{id}` (retorna `ETag: "<version>"`), `PUT /api/documents/{id}` (controle otimista via `@Version` e cabeçalho opcional `If-Match`, retornando `409 Conflict` em escrita concorrente ou versão obsoleta), `POST /api/documents/{id}/reindex`, `POST /api/documents/reindex-all`, `DELETE /api/documents/{id}`.
+- **Deduplicação:** baseada em `SHA-256(title + "\n" + normalizedContent)`. O mesmo texto enviado com o mesmo título retorna o documento existente (`200 OK`, `deduplicated=true`); o mesmo texto enviado com outro título cria um documento separado (`deduplicated=false`).
+- **Validação de upload (`/api/documents/upload`):** exige nome de arquivo válido sem path traversal (`..`, `/`, `\`) → `400 Bad Request`, extensão na allowlist (`.txt`, `.md`, `.markdown`, `.csv`) e conteúdo UTF-8 estrito sem bytes nulos (`0x00`) → `415 Unsupported Media Type`, e tamanho máximo de 2 MB → `413 Payload Too Large`.
+- **Busca e Q&A:** `POST /api/search`, `POST /api/qa/ask`, `GET /api/qa/history?answered=true|false`, `GET /api/qa/history/{id}`.
+- **Ollama opcional (`LLM_PROVIDER=ollama`):** timeout configurável, `503 Service Unavailable` (`ProblemDetail`) em falha/indisponibilidade, fallback extrativo opt-in (`OLLAMA_FALLBACK_TO_EXTRACTIVE=true`), e detecção de recusa tanto pelo token `INSUFFICIENT_EVIDENCE` quanto por recusas em linguagem natural sem citação (ex.: `"I can't answer that"`).
 
-### Principais endpoints
+### Avaliação de busca: calibração separada, conjunto cego ampliado e curva de limiares
 
-- **Documentos:** `POST /api/documents`, `POST /api/documents/async` (`202`), `POST /api/documents/upload` (`?async=true|false`), `GET /api/documents?status=READY&page=0&size=20`, `GET /api/documents/{id}`, `PUT /api/documents/{id}`, `POST /api/documents/{id}/reindex`, `POST /api/documents/reindex-all`, `DELETE /api/documents/{id}`
-- **Busca e Q&A:** `POST /api/search`, `POST /api/qa/ask`, `GET /api/qa/history?answered=true|false`, `GET /api/qa/history/{id}`
+A suíte `SyntheticRetrievalEvaluationTest` compara **`tfidf` (baseline)** e **`hybrid` (BM25 + LightStemmer PT/EN + title boost + char 4-gram + cobertura IDF)** sem misturar calibração e avaliação:
 
-### Avaliação de busca: calibração vs conjunto cego difícil (held-out)
+1. **Conjunto de calibração (5 docs, 12 perguntas: 6 respondíveis + 6 fora de escopo plausíveis):** varre limiares de `0.08` a `0.40` (passo `0.02`) e escolhe o ponto médio da faixa ótima (máxima margem) para cada estratégia:
+   - `tfidf` calibrado em **`0.34`** (`R@1=1.000`, `RefusalAcc=1.000`, `HMean=1.000`)
+   - `hybrid` calibrado em **`0.20`** (`R@1=1.000`, `RefusalAcc=1.000`, `HMean=1.000`)
+2. **Conjunto cego / held-out (10 docs fictícios em 5 pares confusores, 30 perguntas: 14 respondíveis com paráfrases + 16 fora de escopo plausíveis com vocabulário corporativo):**
 
-Para evitar métricas triviais (`1.000` em tudo), a suíte `SyntheticRetrievalEvaluationTest` separa:
-1. **Conjunto de calibração** (3 docs, 4 consultas): usado para calibrar os limiares (`minScoreTfIdf = 0.14`, `minScoreHybrid = 0.17`).
-2. **Conjunto cego (held-out)** (**10 documentos fictícios em 5 pares confusores**: backup de produção vs laptop, viagem vs home office, acesso produtivo vs visitante, SEV-1 vs manutenção programada, férias vs licença médica/parental; **20 perguntas**: **14 respondíveis com paráfrases** + **6 perguntas fora de escopo plausíveis** que compartilham vocabulário corporativo como *reimbursement*, *policy*, *contractors*).
+#### Resultado com os limiares calibrados na calibração
 
-Resultados reais medidos no conjunto held-out:
+| Estratégia (limiar calibrado) | `Recall@1` | `Recall@3` | `MRR` | `Refusal Accuracy` (16 OOS) | `False Refusal Rate` (14 resp.) | `HMean (R@1, RefAcc)` |
+|---|---|---|---|---|---|---|
+| `tfidf` (`@ 0.34`) | `0.643` (9/14) | `0.643` (9/14) | `0.643` | `0.875` (14/16) | `0.357` (5/14) | `0.741` |
+| `hybrid` (`@ 0.20`) | `0.786` (11/14) | `0.786` (11/14) | `0.786` | `0.938` (15/16) | `0.214` (3/14) | `0.855` |
 
-| Estratégia | `Recall@1` | `Recall@3` | `MRR` | `Refusal Accuracy` (6 OOS) | `False Refusal Rate` (14 respondíveis) |
-|---|---|---|---|---|---|
-| `tfidf` (baseline) | `0.857` (12/14) | `0.929` (13/14) | `0.893` | `0.167` (1/6) | `0.071` (1/14) |
-| `hybrid` (padrão) | `0.857` (12/14) | `0.857` (12/14) | `0.857` | `0.833` (5/6) | `0.143` (2/14) |
+#### Curva de varredura de limiares no conjunto cego (30 perguntas)
 
-**Leitura honesta do tradeoff:**
-- O baseline `tfidf` recupera mais documentos no top-3 (`0.929`), mas aceita 5 de 6 perguntas fora de escopo plausíveis (`Refusal Accuracy = 0.167`) porque coincidências isoladas de palavras corporativas já superam o limiar.
-- A busca `hybrid` eleva `Refusal Accuracy` de `0.167` para `0.833` (5/6 recusas corretas), mantendo `Recall@1 = 0.857`, ao custo de 1 falsa recusa adicional em paráfrase com pouca sobreposição lexical (`False Refusal Rate = 0.143`).
+| Limiar | `tfidf` `R@1` | `tfidf` `R@3` | `tfidf` `RefAcc` | `tfidf` `FalseRef` | `hybrid` `R@1` | `hybrid` `R@3` | `hybrid` `RefAcc` | `hybrid` `FalseRef` |
+|---|---|---|---|---|---|---|---|---|
+| `0.14` | `0.857` | `0.929` | `0.125` | `0.071` | `0.857` | `0.857` | `0.625` | `0.143` |
+| `0.17` | `0.857` | `0.857` | `0.125` | `0.071` | `0.857` | `0.857` | `0.813` | `0.143` |
+| `0.20` | `0.857` | `0.857` | `0.688` | `0.143` | `0.786` | `0.786` | `0.938` | `0.214` |
+| `0.24` | `0.857` | `0.857` | `0.688` | `0.143` | `0.643` | `0.643` | `1.000` | `0.357` |
+| `0.28` | `0.714` | `0.714` | `0.813` | `0.286` | `0.571` | `0.571` | `1.000` | `0.429` |
+
+**O que os números sustentam:**
+- Mesmo ajustando o limiar do `tfidf` manualmente no conjunto cego (`@ 0.20–0.24`), ele atinge `R@1=0.857` com `RefAcc=0.688` (11/16 recusas corretas), enquanto `hybrid @ 0.17` mantém o mesmo `R@1=0.857` com `RefAcc=0.813` (13/16, +2 recusas corretas em 16 consultas).
+- Além disso, o limiar calibrado do `tfidf` (`0.34`) transfere pior do corpus de calibração (5 docs) para o corpus cego (10 docs) (`HMean 0.741` vs `0.855` do `hybrid`).
+- Por outro lado, em limiares altos (`0.24–0.28`), o `hybrid` perde recall mais rápido que o `tfidf`, e **ambos** continuam errando paráfrases sem vocabulário em comum (`FalseRef = 0.143–0.214`) porque não usam embeddings densos.
 
 ### Como rodar os testes sem Docker e sem rede (PowerShell 5.1)
 
@@ -62,24 +55,20 @@ Resultados reais medidos no conjunto held-out:
 
 ### Como subir com PostgreSQL via Docker Compose (PowerShell 5.1)
 
-1. Copie `.env.example` para `.env` (opcional — há defaults locais de desenvolvimento):
+1. Copie `.env.example` para `.env` (opcional — há defaults locais de dev) e suba o stack:
 ```powershell
 Copy-Item .env.example .env
-```
-
-2. Suba PostgreSQL 16 (`:5436`) e a aplicação (`:8085`):
-```powershell
 docker compose up -d --build
 ```
 
-3. Valide a saúde e exercite o fluxo completo:
+2. Exercite a API (exemplo independente do conjunto cego de avaliação):
 ```powershell
 Invoke-RestMethod -Uri http://localhost:8085/actuator/health
 
 $doc = @{
-  title = "Backup Policy"
-  sourceName = "backup-policy.md"
-  content = "Production PostgreSQL databases run automated full snapshots every night at 02:00 UTC. Snapshots are retained for 30 days. RPO is 15 minutes and RTO is 2 hours."
+  title = "Release Freeze Calendar"
+  sourceName = "release-freeze.md"
+  content = "Production deployments are frozen from December 20 through January 3 every year. Emergency hotfixes during the freeze require VP Engineering sign-off and a rollback plan."
 } | ConvertTo-Json
 
 Invoke-RestMethod -Method Post -Uri http://localhost:8085/api/documents `
@@ -88,26 +77,25 @@ Invoke-RestMethod -Method Post -Uri http://localhost:8085/api/documents `
 # Pergunta respondível (cita fonte [1] e grava histórico)
 Invoke-RestMethod -Method Post -Uri http://localhost:8085/api/qa/ask `
   -ContentType "application/json" `
-  -Body (@{ question = "How long are database snapshots retained?" } | ConvertTo-Json)
+  -Body (@{ question = "Who must approve an emergency hotfix during the release freeze?" } | ConvertTo-Json)
 
-# Pergunta fora de escopo plausível (recusada)
+# Pergunta fora de escopo (recusada pelo retrieval-gate)
 Invoke-RestMethod -Method Post -Uri http://localhost:8085/api/qa/ask `
   -ContentType "application/json" `
-  -Body (@{ question = "What is the monthly commuter transit pass reimbursement?" } | ConvertTo-Json)
+  -Body (@{ question = "What is the reimbursement limit for international conference flights?" } | ConvertTo-Json)
 
 # Consultar histórico persistido com citações
 Invoke-RestMethod -Uri "http://localhost:8085/api/qa/history?page=0&size=10"
 ```
 
-4. Derrube apenas este projeto:
+3. Derrube apenas este projeto:
 ```powershell
 docker compose down -v
 ```
 
 ### Modo Ollama local (opcional, PowerShell 5.1)
 
-Com o Ollama rodando localmente em `127.0.0.1:11434` e um modelo já presente (ex.: `llama3.1:8b`):
-
+Com o Ollama ativo em `127.0.0.1:11434` e um modelo já instalado (ex.: `llama3.1:8b`):
 ```powershell
 $env:LLM_PROVIDER = "ollama"
 $env:OLLAMA_BASE_URL = "http://127.0.0.1:11434"
@@ -117,30 +105,27 @@ $env:OLLAMA_FALLBACK_TO_EXTRACTIVE = "false"
 java -jar target\doc-qa-assistant-1.0.0.jar
 ```
 
-Quando o Ollama está indisponível ou retorna erro, o serviço responde `503 Service Unavailable` (`ProblemDetail`); se `OLLAMA_FALLBACK_TO_EXTRACTIVE=true`, cai graciosamente para `extractive-fallback` com `fallbackUsed=true`.
-
 ### Limitações declaradas
 
-- **Sem embeddings densos:** mesmo com BM25, stemming leve e 4-gramas de caracteres, paráfrases sem vocabulário em comum ainda sofrem falsas recusas (`False Refusal Rate = 0.143` no conjunto held-out); para semântica profunda é necessário um modelo de embeddings + índice vetorial (`pgvector`).
+- **Sem embeddings densos:** paráfrases sem termos em comum ainda geram falsas recusas em ambas as estratégias (`tfidf` e `hybrid`); semântica profunda exige embeddings + índice vetorial (`pgvector`).
 - **Ranqueamento em memória sobre chunks `READY`:** adequado para bases pequenas e médias; corpora grandes exigiriam busca full-text no banco (`tsvector`) ou motor dedicado.
-- **Formato de entrada:** apenas texto UTF-8 / Markdown; PDF/DOCX não são parseados.
-- **Processamento assíncrono em memória (`ThreadPoolTaskExecutor`):** se a JVM cair durante `PROCESSING`, o documento precisa ser reindexado via `POST /api/documents/{id}/reindex` (não há fila distribuída externa).
+- **Formato de entrada:** apenas texto UTF-8 / Markdown / CSV; binários, PDF e DOCX são rejeitados com `415`.
+- **Processamento assíncrono em memória (`ThreadPoolTaskExecutor`):** queda da JVM durante `PROCESSING` exige reindexação via `POST /api/documents/{id}/reindex`.
+- **Ollama em Docker:** se o Ollama escutar apenas em `127.0.0.1` no host, rode o jar no host ou exponha o Ollama na interface esperada pelo container.
 - **Sem autenticação/autorização:** foco no pipeline de ingestão, recuperação, recusa e auditoria.
 
 ---
 
 ## English
 
-**Spring Boot 3.5 (Java 21)** grounded **Document Q&A (RAG)** service with **PostgreSQL + Flyway**, **Docker Compose**, full **document lifecycle** (create, SHA-256 deduplication, paginated listing/filtering, chunk inspection, versioned update with conflict protection, reindex, delete), **asynchronous ingestion with state tracking (`PENDING → PROCESSING → READY | FAILED`)**, **hybrid BM25 + char n-gram retrieval compared against a TF-IDF baseline**, **persisted Q&A history with citations**, **ungrounded refusal gating**, and **optional local Ollama integration** (`503` handling or opt-in extractive fallback).
+**Spring Boot 3.5 (Java 21)** grounded **Document Q&A (RAG)** service with **PostgreSQL + Flyway**, **Docker Compose**, full **document lifecycle** (create, `SHA-256(title + content)` deduplication, paginated listing/filtering, chunk inspection, optimistic locking via `@Version` + `ETag`/`If-Match` `409`, reindex, delete), **asynchronous ingestion (`PENDING → PROCESSING → READY | FAILED`)**, **strict UTF-8 upload validation (`400`/`415`/`413`)**, **fair threshold-calibrated comparison between TF-IDF baseline and Hybrid BM25**, **persisted Q&A history with citations**, and **optional local Ollama integration**.
 
-### Held-out synthetic retrieval benchmark (`SyntheticRetrievalEvaluationTest`)
+### Held-out benchmark (10 docs in 5 confusable pairs, 30 queries: 14 answerable + 16 plausible OOS)
 
-Evaluated on 10 fictional documents in 5 confusable pairs and 20 held-out queries (14 answerable with paraphrases + 6 plausible out-of-scope corporate questions), separate from the calibration set:
-
-| Strategy | `Recall@1` | `Recall@3` | `MRR` | `Refusal Accuracy` | `False Refusal Rate` |
-|---|---|---|---|---|---|
-| `tfidf` (baseline) | `0.857` | `0.929` | `0.893` | `0.167` | `0.071` |
-| `hybrid` (default) | `0.857` | `0.857` | `0.857` | `0.833` | `0.143` |
+Thresholds calibrated strictly on a separate 5-doc / 12-query calibration set:
+- `tfidf` (`@ 0.34`): `R@1=0.643`, `R@3=0.643`, `RefusalAcc=0.875`, `FalseRefusal=0.357`, `HMean=0.741`
+- `hybrid` (`@ 0.20`): `R@1=0.786`, `R@3=0.786`, `RefusalAcc=0.938`, `FalseRefusal=0.214`, `HMean=0.855`
+- Best held-out sweep points: `tfidf @ 0.20–0.24` (`R@1=0.857`, `RefAcc=0.688`) vs `hybrid @ 0.17` (`R@1=0.857`, `RefAcc=0.813`) and `hybrid @ 0.20` (`R@1=0.786`, `RefAcc=0.938`).
 
 ### Running tests & Docker Compose (PowerShell 5.1)
 
@@ -152,9 +137,8 @@ docker compose down -v
 
 ### Declared limitations
 
-- **No dense vector embeddings:** pure paraphrases with zero shared stems can still trigger false refusals (`0.143` on held-out).
-- **In-memory scoring over `READY` chunks:** suited for small/medium corpora; large corpora need `pgvector` or DB full-text search.
-- **Plain text / Markdown UTF-8 only; in-process `@Async` executor; no auth layer.**
+- **No dense vector embeddings:** pure paraphrases with zero shared vocabulary still cause false refusals in both retrievers.
+- **In-memory scoring over `READY` chunks; plain UTF-8 text/Markdown/CSV only; in-process `@Async` executor; no auth layer.**
 
 ## License
 

@@ -32,6 +32,7 @@ public class DocumentEntity {
     @Column(name = "status", nullable = false, length = 24)
     private DocumentStatus status;
 
+    @Version
     @Column(name = "version", nullable = false)
     private int version;
 
@@ -112,7 +113,6 @@ public class DocumentEntity {
         this.rawContent = rawContent;
         this.charCount = rawContent.length();
         this.contentHash = contentHash;
-        this.version++;
         this.updatedAt = truncated;
     }
 }
