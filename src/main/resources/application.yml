@@ -1,0 +1,40 @@
+server:
+  port: ${SERVER_PORT:8085}
+
+spring:
+  application:
+    name: doc-qa-assistant
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:h2:mem:docqa_db;MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE}
+    username: ${SPRING_DATASOURCE_USERNAME:sa}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+  flyway:
+    enabled: true
+  servlet:
+    multipart:
+      max-file-size: 2MB
+      max-request-size: 2MB
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+app:
+  chunking:
+    max-chars: 420
+    overlap-chars: 80
+  retrieval:
+    top-k: 3
+    min-score: 0.14
+  llm:
+    provider: ${LLM_PROVIDER:extractive}
+    ollama:
+      base-url: ${OLLAMA_BASE_URL:http://127.0.0.1:11434}
+      model: ${OLLAMA_MODEL:llama3.1:8b}
+      timeout-seconds: 30
