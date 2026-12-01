@@ -30,11 +30,14 @@ app:
     max-chars: 420
     overlap-chars: 80
   retrieval:
+    default-strategy: ${RETRIEVAL_STRATEGY:hybrid}
     top-k: 3
-    min-score: 0.14
+    min-score-tfidf: 0.14
+    min-score-hybrid: 0.17
   llm:
     provider: ${LLM_PROVIDER:extractive}
     ollama:
       base-url: ${OLLAMA_BASE_URL:http://127.0.0.1:11434}
       model: ${OLLAMA_MODEL:llama3.1:8b}
-      timeout-seconds: 30
+      timeout-seconds: ${OLLAMA_TIMEOUT_SECONDS:30}
+      fallback-to-extractive: ${OLLAMA_FALLBACK_TO_EXTRACTIVE:false}

@@ -1,5 +1,6 @@
 package com.portfolio.docqa.web;
 
+import com.portfolio.docqa.domain.DocumentStatus;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
@@ -21,20 +22,55 @@ public final class DocQaDtos {
     ) {
     }
 
+    public record UpdateDocumentRequest(
+            @NotBlank @Size(max = 180) String title,
+            @Size(max = 180) String sourceName,
+            @NotBlank @Size(max = 100_000) String content
+    ) {
+    }
+
     public record DocumentResponse(
             UUID id,
             String title,
             String sourceName,
+            DocumentStatus status,
+            int version,
             int charCount,
             int chunkCount,
-            Instant createdAt
+            boolean deduplicated,
+            String errorMessage,
+            Instant createdAt,
+            Instant updatedAt,
+            Instant indexedAt
+    ) {
+    }
+
+    public record ChunkView(
+            UUID id,
+            int chunkIndex,
+            int startOffset,
+            int endOffset,
+            String content
+    ) {
+    }
+
+    public record DocumentDetailResponse(
+            DocumentResponse document,
+            List<ChunkView> chunks
+    ) {
+    }
+
+    public record ReindexSummaryResponse(
+            int reindexedDocuments,
+            int totalChunks
     ) {
     }
 
     public record SearchRequest(
             @NotBlank @Size(max = 500) String query,
             @Min(1) @Max(10) Integer topK,
-            Double minScore
+            Double minScore,
+            String strategy
     ) {
     }
 
@@ -52,16 +88,37 @@ public final class DocQaDtos {
     public record AskRequest(
             @NotBlank @Size(max = 500) String question,
             @Min(1) @Max(10) Integer topK,
-            Double minScore
+            Double minScore,
+            String strategy
     ) {
     }
 
     public record AskResponse(
+            UUID historyId,
             String question,
             boolean answered,
             String answer,
             String refusalReason,
             String provider,
+            String retrievalStrategy,
+            boolean fallbackUsed,
+            long latencyMs,
+            List<CitationResponse> citations
+    ) {
+    }
+
+    public record QaHistoryResponse(
+            UUID id,
+            String question,
+            boolean answered,
+            String answer,
+            String refusalReason,
+            String provider,
+            String retrievalStrategy,
+            boolean fallbackUsed,
+            double topScore,
+            long latencyMs,
+            Instant createdAt,
             List<CitationResponse> citations
     ) {
     }

@@ -10,8 +10,12 @@ public interface AnswerGenerator {
             boolean answered,
             String answer,
             String refusalReason,
-            String providerName
+            String providerName,
+            boolean fallbackUsed
     ) {
+        public GenerationResult(boolean answered, String answer, String refusalReason, String providerName) {
+            this(answered, answer, refusalReason, providerName, false);
+        }
     }
 
     GenerationResult generate(String question, List<TfIdfSimilarityEngine.ScoredChunk> evidence);

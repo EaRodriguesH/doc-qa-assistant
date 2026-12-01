@@ -1,0 +1,11 @@
+package com.portfolio.docqa.llm;
+
+public class OllamaUnavailableException extends RuntimeException {
+    public OllamaUnavailableException(String message, Throwable cause) {
+        super(message, cause);
+    }
+
+    public OllamaUnavailableException(String message) {
+        super(message);
+    }
+}

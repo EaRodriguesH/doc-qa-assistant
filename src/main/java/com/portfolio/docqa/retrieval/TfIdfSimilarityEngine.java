@@ -14,7 +14,12 @@ import java.util.Set;
 import java.util.UUID;
 
 @Component
-public class TfIdfSimilarityEngine {
+public class TfIdfSimilarityEngine implements ChunkRetriever {
+
+    @Override
+    public String strategyName() {
+        return "tfidf";
+    }
 
     public record ScoredChunk(
             UUID documentId,
