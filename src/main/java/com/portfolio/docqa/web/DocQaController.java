@@ -68,6 +68,9 @@ public class DocQaController {
 
         byte[] bytes = file.getBytes();
         String text = decodeStrictUtf8Text(bytes);
+        if (NoControlCharsValidator.containsDisallowedControlChars(title)) {
+            throw new IllegalArgumentException("title must not contain NUL or control characters (except \\n, \\r, \\t)");
+        }
         String effectiveTitle = (title != null && !title.isBlank()) ? title.trim() : safeFileName;
 
         if (async) {

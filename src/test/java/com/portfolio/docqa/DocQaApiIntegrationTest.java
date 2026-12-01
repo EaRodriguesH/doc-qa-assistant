@@ -139,4 +139,93 @@ class DocQaApiIntegrationTest {
         mockMvc.perform(multipart("/api/documents/upload").file(badExt))
                 .andExpect(status().isUnsupportedMediaType());
     }
+
+    @Test
+    void rejectsNulAndControlCharsWith400AcrossJsonAndUploadEndpointsWhileAllowingWhitespace() throws Exception {
+        // Valid document with \n, \r, \t must still succeed
+        String createdJson = mockMvc.perform(post("/api/documents")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "title": "Whitespace Friendly Guide",
+                                  "sourceName": "guide.md",
+                                  "content": "Line one\\r\\n\\tIndented line two with enough words for chunking."
+                                }
+                                """))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        String docId = objectMapper.readTree(createdJson).get("id").asText();
+
+        // POST /api/documents with NUL in content, title, sourceName, and BEL control char
+        mockMvc.perform(post("/api/documents")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"x\",\"content\":\"abc\\u0000def ghi jkl mno pqr stu\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.content").exists());
+
+        mockMvc.perform(post("/api/documents")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"bad\\u0000title\",\"content\":\"valid content text here\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.title").exists());
+
+        mockMvc.perform(post("/api/documents")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"ok\",\"sourceName\":\"src\\u0000.md\",\"content\":\"valid content text here\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.sourceName").exists());
+
+        mockMvc.perform(post("/api/documents")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"ok\",\"content\":\"bell\\u0007control char\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.content").exists());
+
+        // POST /api/documents/async with NUL in content
+        mockMvc.perform(post("/api/documents/async")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"ok\",\"content\":\"async\\u0000payload\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.content").exists());
+
+        // PUT /api/documents/{id} with NUL in title, sourceName, and content
+        mockMvc.perform(put("/api/documents/" + docId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"bad\\u0000\",\"content\":\"updated valid content\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.title").exists());
+
+        mockMvc.perform(put("/api/documents/" + docId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"ok\",\"sourceName\":\"bad\\u0001.md\",\"content\":\"updated valid content\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.sourceName").exists());
+
+        mockMvc.perform(put("/api/documents/" + docId)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"ok\",\"content\":\"updated\\u0000content\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.content").exists());
+
+        // POST /api/qa/ask with NUL in question
+        mockMvc.perform(post("/api/qa/ask")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"what\\u0000 is it\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.question").exists());
+
+        // POST /api/search with NUL in query
+        mockMvc.perform(post("/api/search")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"query\":\"search\\u0000term\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.query").exists());
+
+        // POST /api/documents/upload with NUL in title param
+        MockMultipartFile validFile = new MockMultipartFile(
+                "file", "clean.txt", "text/plain",
+                "Valid plain text content for upload test.".getBytes(StandardCharsets.UTF_8));
+        mockMvc.perform(multipart("/api/documents/upload").file(validFile).param("title", "bad\u0000title"))
+                .andExpect(status().isBadRequest());
+    }
 }

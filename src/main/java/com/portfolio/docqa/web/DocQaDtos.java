@@ -16,16 +16,16 @@ public final class DocQaDtos {
     }
 
     public record IngestDocumentRequest(
-            @NotBlank @Size(max = 180) String title,
-            @Size(max = 180) String sourceName,
-            @NotBlank @Size(max = 100_000) String content
+            @NotBlank @Size(max = 180) @NoControlChars String title,
+            @Size(max = 180) @NoControlChars String sourceName,
+            @NotBlank @Size(max = 100_000) @NoControlChars String content
     ) {
     }
 
     public record UpdateDocumentRequest(
-            @NotBlank @Size(max = 180) String title,
-            @Size(max = 180) String sourceName,
-            @NotBlank @Size(max = 100_000) String content
+            @NotBlank @Size(max = 180) @NoControlChars String title,
+            @Size(max = 180) @NoControlChars String sourceName,
+            @NotBlank @Size(max = 100_000) @NoControlChars String content
     ) {
     }
 
@@ -67,7 +67,7 @@ public final class DocQaDtos {
     }
 
     public record SearchRequest(
-            @NotBlank @Size(max = 500) String query,
+            @NotBlank @Size(max = 500) @NoControlChars String query,
             @Min(1) @Max(10) Integer topK,
             Double minScore,
             String strategy
@@ -86,7 +86,7 @@ public final class DocQaDtos {
     }
 
     public record AskRequest(
-            @NotBlank @Size(max = 500) String question,
+            @NotBlank @Size(max = 500) @NoControlChars String question,
             @Min(1) @Max(10) Integer topK,
             Double minScore,
             String strategy
